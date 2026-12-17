@@ -34,6 +34,7 @@ origin/main) is used.
 """
 import argparse
 import datetime
+import html
 import re
 import subprocess
 import sys
@@ -46,6 +47,7 @@ HEADER_LINES = 40
 COPYRIGHT_RE = re.compile(r"Copyright\s*(\(c\)|©)", re.IGNORECASE)
 YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 STOP_RE = re.compile(r"^(This program|SPDX|All rights|Contributors|Licensed|The program)", re.I)
+IDENTIFICATION_RE = re.compile(r'<Identification\b[^>]*\bDescription="([^"]*)"', re.S)
 PREFIX_RE = re.compile(r"^\s*(/\*+|\*+/?|//+|#+|<!--|-->|;+|--)?\s?")
 
 
@@ -60,9 +62,19 @@ def strip_prefix(line):
     return PREFIX_RE.sub("", line, count=1).strip()
 
 
+def header_text(text):
+    """4diac type files (.fbt, .fct, .adp, .sub, ...) keep the header in one XML
+    attribute, <Identification Description="...">, with &#10; as line breaks.
+    Return that attribute as plain text, otherwise the file unchanged."""
+    if not text.lstrip().startswith("<?xml"):
+        return text
+    m = IDENTIFICATION_RE.search(text)
+    return html.unescape(m.group(1)) if m else text
+
+
 def copyright_block(text):
     """Return (start, end, lines) of the first copyright block in the header, or None."""
-    lines = text.splitlines()[:HEADER_LINES]
+    lines = header_text(text).splitlines()[:HEADER_LINES]
     for i, line in enumerate(lines):
         if COPYRIGHT_RE.search(line):
             j = i + 1
@@ -94,7 +106,7 @@ def problems_in_block(block, expected_year=None):
 
 
 def misspellings(text):
-    head = "\n".join(text.splitlines()[:HEADER_LINES])
+    head = "\n".join(header_text(text).splitlines()[:HEADER_LINES])
     return [f"misspelled holder '{bad}', should be '{good}'" for bad, good in MISSPELLINGS.items() if bad in head]
 
 
@@ -153,16 +165,22 @@ def main():
             found += problems_in_block(block, year)
         elif kind in "MR" and block:
             start, end, _ = block
-            if changed_lines(diff_args, path) & set(range(start + 1, end + 1)):
+            ob = None
+            if old_rev:
+                try:
+                    ob = copyright_block(git("show", f"{old_rev}:{src}"))
+                except (RuntimeError, UnicodeDecodeError):
+                    pass
+            if header_text(new) is not new:
+                # XML type file: block lines are lines of the attribute, not of the file
+                touched = ob is None or ob[2] != block[2]
+            else:
+                touched = bool(changed_lines(diff_args, path) & set(range(start + 1, end + 1)))
+            if touched:
                 old_first = None
-                if old_rev:
-                    try:
-                        ob = copyright_block(git("show", f"{old_rev}:{src}"))
-                        if ob:
-                            ys = YEAR_RE.findall("\n".join(ob[2]))
-                            old_first = ys[0] if ys else None
-                    except RuntimeError:
-                        pass
+                if ob:
+                    ys = YEAR_RE.findall("\n".join(ob[2]))
+                    old_first = ys[0] if ys else None
                 found += problems_in_block(block, old_first)
         for p in found:
             errors.append(f"{path}: {p}")
